@@ -1031,11 +1031,9 @@
             [BLOCK.WOOD]: new THREE.MeshLambertMaterial({ map: woodTex }),
             [BLOCK.LEAVES]: new THREE.MeshLambertMaterial({ map: leavesTex }),
             [BLOCK.BEDROCK]: new THREE.MeshLambertMaterial({ map: bedrockTex }),
-            [BLOCK.GOLD_BAR]: new THREE.MeshStandardMaterial({
+            [BLOCK.GOLD_BAR]: new THREE.MeshLambertMaterial({
               map: goldTex,
-              roughness: 0.25,
-              metalness: 0.65,
-              emissive: new THREE.Color(0x553c00),
+              emissive: new THREE.Color(0x664800),
               emissiveIntensity: 0.45,
             }),
           };
@@ -1086,7 +1084,7 @@
       }
 
       // ---------------------------------------------------------------------------
-      // 5. VOXEL WORLD STATE & RENDERING
+      // 5. VOXEL WORLD STATE & INSTANCED RENDERING (Mobile & Desktop GPU Optimized)
       // ---------------------------------------------------------------------------
       class VoxelWorld {
         constructor(scene, networkBridge) {
@@ -1097,14 +1095,16 @@
           this.maxY = WORLD_CONFIG.MAX_Y;
 
           this.blocks = new Uint8Array(this.sizeX * this.maxY * this.sizeZ);
-          this.meshes = new Map(); // key "x,y,z" -> THREE.Mesh
+          this.visibleBlocks = new Map(); // key "x,y,z" -> { gx, gy, gz, blockType }
           this.goldLocations = new Set(); // tracks all buried/placed GOLD_BAR keys
-          this.goldShimmerParticles = [];
+          this.instancedMeshes = {};
+          this.needsRebuild = false;
 
           this.boxGeo = new THREE.BoxGeometry(1, 1, 1);
           this.materials = TextureFactory.buildMaterials();
           this.worldGroup = new THREE.Group();
           this.scene.add(this.worldGroup);
+          this._dummy = new THREE.Object3D();
         }
 
         idx(x, y, z) {
@@ -1147,30 +1147,63 @@
           );
         }
 
-        updateBlockMesh(x, y, z) {
+        updateBlockVisibility(x, y, z) {
           if (!this.inBounds(x, y, z)) return;
           const k = this.key(x, y, z);
           const type = this.getBlock(x, y, z);
-          const existing = this.meshes.get(k);
 
           if (type === BLOCK.AIR || !this.isFaceExposed(x, y, z)) {
-            if (existing) {
-              this.worldGroup.remove(existing);
-              this.meshes.delete(k);
+            if (this.visibleBlocks.delete(k)) {
+              this.needsRebuild = true;
             }
             return;
           }
 
-          if (existing) {
-            existing.material = this.materials[type];
-            existing.userData.blockType = type;
-          } else {
-            const mesh = new THREE.Mesh(this.boxGeo, this.materials[type]);
-            mesh.position.set(x + 0.5, y + 0.5, z + 0.5);
-            mesh.userData = { gx: x, gy: y, gz: z, blockType: type };
-            this.worldGroup.add(mesh);
-            this.meshes.set(k, mesh);
+          const prev = this.visibleBlocks.get(k);
+          if (!prev || prev.blockType !== type) {
+            this.visibleBlocks.set(k, { gx: x, gy: y, gz: z, blockType: type });
+            this.needsRebuild = true;
           }
+        }
+
+        rebuildInstancedMeshes() {
+          // Dispose previous instanced batches
+          Object.values(this.instancedMeshes).forEach((im) => {
+            this.worldGroup.remove(im);
+            im.dispose();
+          });
+          this.instancedMeshes = {};
+
+          // Group visible blocks by type
+          const buckets = {};
+          this.visibleBlocks.forEach((entry) => {
+            if (!buckets[entry.blockType]) buckets[entry.blockType] = [];
+            buckets[entry.blockType].push(entry);
+          });
+
+          // Create one fast GPU InstancedMesh per block type (<= 7 draw calls total!)
+          Object.keys(buckets).forEach((typeStr) => {
+            const type = Number(typeStr);
+            const list = buckets[type];
+            const im = new THREE.InstancedMesh(
+              this.boxGeo,
+              this.materials[type],
+              list.length,
+            );
+            im.userData.blockEntries = list;
+
+            for (let i = 0; i < list.length; i++) {
+              const b = list[i];
+              this._dummy.position.set(b.gx + 0.5, b.gy + 0.5, b.gz + 0.5);
+              this._dummy.updateMatrix();
+              im.setMatrixAt(i, this._dummy.matrix);
+            }
+            im.instanceMatrix.needsUpdate = true;
+            this.worldGroup.add(im);
+            this.instancedMeshes[type] = im;
+          });
+
+          this.needsRebuild = false;
         }
 
         setBlock(x, y, z, type, notifyNetwork = false) {
@@ -1186,13 +1219,17 @@
           }
 
           // Update this block and its 6 neighbors for face-culled rendering
-          this.updateBlockMesh(x, y, z);
-          this.updateBlockMesh(x + 1, y, z);
-          this.updateBlockMesh(x - 1, y, z);
-          this.updateBlockMesh(x, y + 1, z);
-          this.updateBlockMesh(x, y - 1, z);
-          this.updateBlockMesh(x, y, z + 1);
-          this.updateBlockMesh(x, y, z - 1);
+          this.updateBlockVisibility(x, y, z);
+          this.updateBlockVisibility(x + 1, y, z);
+          this.updateBlockVisibility(x - 1, y, z);
+          this.updateBlockVisibility(x, y + 1, z);
+          this.updateBlockVisibility(x, y - 1, z);
+          this.updateBlockVisibility(x, y, z + 1);
+          this.updateBlockVisibility(x, y, z - 1);
+
+          if (this.needsRebuild) {
+            this.rebuildInstancedMeshes();
+          }
 
           if (notifyNetwork) {
             const action = type === BLOCK.AIR ? "EXCAVATE" : "BURY";
@@ -1208,34 +1245,32 @@
         }
 
         generate(seed = Date.now()) {
-          // Clear existing meshes
-          this.meshes.forEach((m) => this.worldGroup.remove(m));
-          this.meshes.clear();
+          this.visibleBlocks.clear();
           this.goldLocations.clear();
           this.blocks.fill(BLOCK.AIR);
 
           const noise = new SeededNoise(seed);
           const heightMap = new Int32Array(this.sizeX * this.sizeZ);
 
-          // 1. Terrain Height & Strata
+          // 1. Generate rolling procedural terrain layers
           for (let x = 0; x < this.sizeX; x++) {
             for (let z = 0; z < this.sizeZ; z++) {
-              const n = noise.fbm(x, z);
-              const h = Math.max(
-                4,
+              const hVal = noise.fbm(x, z);
+              const surfaceY = Math.max(
+                3,
                 Math.min(
                   this.maxY - 6,
-                  Math.floor(WORLD_CONFIG.BASE_HEIGHT + (n - 0.45) * 8),
+                  Math.floor(WORLD_CONFIG.BASE_HEIGHT + (hVal - 0.5) * 8),
                 ),
               );
-              heightMap[x + z * this.sizeX] = h;
+              heightMap[x + z * this.sizeX] = surfaceY;
 
-              for (let y = 0; y <= h; y++) {
-                let block = BLOCK.STONE;
-                if (y === 0) block = BLOCK.BEDROCK;
-                else if (y === h) block = BLOCK.GRASS;
-                else if (y >= h - 2) block = BLOCK.DIRT;
-                this.blocks[this.idx(x, y, z)] = block;
+              for (let y = 0; y <= surfaceY; y++) {
+                let type = BLOCK.STONE;
+                if (y === 0) type = BLOCK.BEDROCK;
+                else if (y === surfaceY) type = BLOCK.GRASS;
+                else if (y >= surfaceY - 2) type = BLOCK.DIRT;
+                this.blocks[this.idx(x, y, z)] = type;
               }
             }
           }
@@ -1297,7 +1332,7 @@
             }
           }
 
-          // 4. Build initial visible meshes
+          // 4. Build initial visible blocks & upload GPU instanced batches
           for (let x = 0; x < this.sizeX; x++) {
             for (let y = 0; y < this.maxY; y++) {
               for (let z = 0; z < this.sizeZ; z++) {
@@ -1305,11 +1340,17 @@
                   this.getBlock(x, y, z) !== BLOCK.AIR &&
                   this.isFaceExposed(x, y, z)
                 ) {
-                  this.updateBlockMesh(x, y, z);
+                  this.visibleBlocks.set(this.key(x, y, z), {
+                    gx: x,
+                    gy: y,
+                    gz: z,
+                    blockType: this.getBlock(x, y, z),
+                  });
                 }
               }
             }
           }
+          this.rebuildInstancedMeshes();
         }
 
         getSurfaceY(x, z) {
@@ -1354,10 +1395,9 @@
           const shirtMat = new THREE.MeshLambertMaterial({ color: 0x0ea5e9 }); // Cyan tunic
           const pantsMat = new THREE.MeshLambertMaterial({ color: 0x312e81 }); // Indigo trousers
           const eyeBlackMat = new THREE.MeshBasicMaterial({ color: 0x09090b });
-          const goldHeldMat = new THREE.MeshStandardMaterial({
+          const goldHeldMat = new THREE.MeshLambertMaterial({
             color: 0xfacc15,
-            metalness: 0.6,
-            roughness: 0.25,
+            emissive: 0x553c00,
           });
 
           // Dimensions (Total height ~ 1.75 blocks)
@@ -1459,7 +1499,8 @@
             });
           } else if (materials[selectedSlotItem]) {
             this.heldItemMesh.scale.set(1.1, 1.1, 1.1);
-            this.heldItemMesh.material = materials[selectedSlotItem];
+            const mat = materials[selectedSlotItem];
+            this.heldItemMesh.material = Array.isArray(mat) ? mat[2] : mat;
           }
         }
 
@@ -1563,10 +1604,12 @@
           this.canvas = document.getElementById("game-canvas");
           this.renderer = new THREE.WebGLRenderer({
             canvas: this.canvas,
-            antialias: true,
+            antialias: false,
             powerPreference: "high-performance",
           });
-          this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+          this.renderer.setPixelRatio(
+            Math.min(window.devicePixelRatio || 1, 2),
+          );
           this.renderer.setSize(window.innerWidth, window.innerHeight);
 
           this.scene = new THREE.Scene();
@@ -1811,35 +1854,33 @@
                 -1.25,
                 1.15,
               );
-              return;
+            } else if (this.isMouseDragging) {
+              const dx = e.clientX - this.lastPointer.x;
+              const dy = e.clientY - this.lastPointer.y;
+              if (Math.hypot(dx, dy) > 3) this.dragMoved = true;
+              this.yaw -= dx * 0.0055;
+              this.pitch = THREE.MathUtils.clamp(
+                this.pitch - dy * 0.0055,
+                -1.25,
+                1.15,
+              );
+              this.lastPointer = { x: e.clientX, y: e.clientY };
             }
-            if (!this.isMouseDragging) return;
-            const dx = e.clientX - this.lastPointer.x;
-            const dy = e.clientY - this.lastPointer.y;
-            if (Math.hypot(dx, dy) > 4) this.dragMoved = true;
-            this.yaw -= dx * 0.0055;
-            this.pitch = THREE.MathUtils.clamp(
-              this.pitch - dy * 0.0055,
-              -1.25,
-              1.15,
-            );
-            this.lastPointer = { x: e.clientX, y: e.clientY };
           });
 
           window.addEventListener("mouseup", (e) => {
-            if (!this.isMouseDragging) return;
-            this.isMouseDragging = false;
-            // If user clicked without dragging, perform Dig (Left) or Bury/Place (Right)
-            if (!this.dragMoved && e.target === this.canvas) {
+            if (this.isMouseDragging && !this.dragMoved) {
               if (e.button === 0) this.digTargetedBlock();
               else if (e.button === 2) this.placeOrBuryBlock();
             }
+            this.isMouseDragging = false;
           });
 
-          // Touch Camera Look on Canvas
+          // Touch Camera Look on Canvas (passive: false prevents Android Chrome gesture interception)
           this.canvas.addEventListener(
             "touchstart",
             (e) => {
+              if (e.cancelable) e.preventDefault();
               for (let i = 0; i < e.changedTouches.length; i++) {
                 const t = e.changedTouches[i];
                 if (this.cameraTouchId === null) {
@@ -1848,12 +1889,13 @@
                 }
               }
             },
-            { passive: true },
+            { passive: false },
           );
 
           this.canvas.addEventListener(
             "touchmove",
             (e) => {
+              if (e.cancelable) e.preventDefault();
               for (let i = 0; i < e.changedTouches.length; i++) {
                 const t = e.changedTouches[i];
                 if (t.identifier === this.cameraTouchId) {
@@ -1869,7 +1911,7 @@
                 }
               }
             },
-            { passive: true },
+            { passive: false },
           );
 
           const endCameraTouch = (e) => {
@@ -1889,25 +1931,40 @@
           // Virtual Thumbstick Setup
           this.setupVirtualJoystick();
 
-          // Mobile Tactile Action Buttons
-          document
-            .getElementById("touch-btn-dig")
-            .addEventListener("click", () => this.digTargetedBlock());
-          document
-            .getElementById("touch-btn-place")
-            .addEventListener("click", () => this.placeOrBuryBlock());
-          document
-            .getElementById("touch-btn-build")
-            .addEventListener("click", () => this.buildScaffoldBlock());
-          document
-            .getElementById("touch-btn-jump")
-            .addEventListener("click", () => {
-              if (this.isGrounded) {
-                this.playerVel.y = 7.4;
-                this.isGrounded = false;
-                this.sfx.playJump();
+          // Mobile Tactile Action Buttons (Respond to both touchstart & click reliably on Android)
+          const bindTapAction = (id, fn) => {
+            const el = document.getElementById(id);
+            let touched = false;
+            el.addEventListener(
+              "touchstart",
+              (e) => {
+                if (e.cancelable) e.preventDefault();
+                e.stopPropagation();
+                touched = true;
+                fn();
+              },
+              { passive: false },
+            );
+            el.addEventListener("click", (e) => {
+              e.stopPropagation();
+              if (touched) {
+                touched = false;
+                return;
               }
+              fn();
             });
+          };
+
+          bindTapAction("touch-btn-dig", () => this.digTargetedBlock());
+          bindTapAction("touch-btn-place", () => this.placeOrBuryBlock());
+          bindTapAction("touch-btn-build", () => this.buildScaffoldBlock());
+          bindTapAction("touch-btn-jump", () => {
+            if (this.isGrounded) {
+              this.playerVel.y = 7.4;
+              this.isGrounded = false;
+              this.sfx.playJump();
+            }
+          });
 
           // Header Utility Buttons
           document
@@ -1951,6 +2008,7 @@
           const zone = document.getElementById("joystick-zone");
           const knob = document.getElementById("joystick-knob");
           let joyTouchId = null;
+          let isMouseJoyActive = false;
           const maxRadius = 38;
 
           const updateJoy = (clientX, clientY) => {
@@ -1971,14 +2029,17 @@
 
           const resetJoy = () => {
             joyTouchId = null;
+            isMouseJoyActive = false;
             knob.style.transform = "translate(-50%, -50%)";
             this.joyVec.x = 0;
             this.joyVec.y = 0;
           };
 
+          // Touch Events (Android / iOS Mobile)
           zone.addEventListener(
             "touchstart",
             (e) => {
+              if (e.cancelable) e.preventDefault();
               e.stopPropagation();
               if (joyTouchId === null && e.changedTouches.length > 0) {
                 joyTouchId = e.changedTouches[0].identifier;
@@ -1988,12 +2049,13 @@
                 );
               }
             },
-            { passive: true },
+            { passive: false },
           );
 
           zone.addEventListener(
             "touchmove",
             (e) => {
+              if (e.cancelable) e.preventDefault();
               e.stopPropagation();
               for (let i = 0; i < e.changedTouches.length; i++) {
                 if (e.changedTouches[i].identifier === joyTouchId) {
@@ -2004,34 +2066,46 @@
                 }
               }
             },
-            { passive: true },
+            { passive: false },
           );
 
-          zone.addEventListener(
-            "touchend",
-            (e) => {
-              for (let i = 0; i < e.changedTouches.length; i++) {
-                if (e.changedTouches[i].identifier === joyTouchId) resetJoy();
+          const handleJoyEnd = (e) => {
+            if (joyTouchId === null) return;
+            for (let i = 0; i < e.changedTouches.length; i++) {
+              if (e.changedTouches[i].identifier === joyTouchId) {
+                resetJoy();
+                return;
               }
-            },
-            { passive: true },
-          );
+            }
+            // Fallback: if our tracked finger is no longer in active touches, reset cleanly
+            let stillActive = false;
+            for (let i = 0; i < e.touches.length; i++) {
+              if (e.touches[i].identifier === joyTouchId) {
+                stillActive = true;
+                break;
+              }
+            }
+            if (!stillActive) resetJoy();
+          };
 
-          zone.addEventListener("touchcancel", resetJoy, { passive: true });
+          zone.addEventListener("touchend", handleJoyEnd, { passive: true });
+          zone.addEventListener("touchcancel", handleJoyEnd, { passive: true });
 
-          // Also support mouse drag on joystick for desktop testing
-          let mouseJoy = false;
+          // Mouse Events (Desktop Testing & Accessibility)
           zone.addEventListener("mousedown", (e) => {
+            e.preventDefault();
             e.stopPropagation();
-            mouseJoy = true;
+            isMouseJoyActive = true;
             updateJoy(e.clientX, e.clientY);
           });
+
           window.addEventListener("mousemove", (e) => {
-            if (mouseJoy) updateJoy(e.clientX, e.clientY);
+            if (!isMouseJoyActive) return;
+            updateJoy(e.clientX, e.clientY);
           });
+
           window.addEventListener("mouseup", () => {
-            if (mouseJoy) {
-              mouseJoy = false;
+            if (isMouseJoyActive) {
               resetJoy();
             }
           });
@@ -2049,10 +2123,16 @@
         // -------------------------------------------------------------------------
         // VOXEL RAYCAST TARGETING (Digging & Burying)
         // -------------------------------------------------------------------------
+        getHitBlockData(hit) {
+          if (!hit || !hit.object || !hit.object.userData.blockEntries)
+            return null;
+          return hit.object.userData.blockEntries[hit.instanceId] || null;
+        }
+
         updateBlockTargeting() {
           // Cast from screen center
           this.raycaster.setFromCamera(new THREE.Vector2(0, 0), this.camera);
-          const candidates = Array.from(this.world.meshes.values());
+          const candidates = Object.values(this.world.instancedMeshes);
           const hits = this.raycaster.intersectObjects(candidates, false);
 
           const eyePos = new THREE.Vector3(
@@ -2064,14 +2144,17 @@
 
           for (let i = 0; i < hits.length; i++) {
             const hit = hits[i];
-            if (hit.point.distanceTo(eyePos) <= WORLD_CONFIG.REACH_DISTANCE) {
+            if (
+              hit.point.distanceTo(eyePos) <= WORLD_CONFIG.REACH_DISTANCE &&
+              this.getHitBlockData(hit)
+            ) {
               this.targetedHit = hit;
               break;
             }
           }
 
           if (this.targetedHit) {
-            const { gx, gy, gz } = this.targetedHit.object.userData;
+            const { gx, gy, gz } = this.getHitBlockData(this.targetedHit);
             this.selectionBox.position.set(gx + 0.5, gy + 0.5, gz + 0.5);
             this.selectionBox.visible = true;
           } else {
@@ -2081,9 +2164,10 @@
 
         digTargetedBlock() {
           this.avatar.triggerActionSwing();
-          if (!this.targetedHit) return;
+          const blockData = this.getHitBlockData(this.targetedHit);
+          if (!blockData) return;
 
-          const { gx, gy, gz, blockType } = this.targetedHit.object.userData;
+          const { gx, gy, gz, blockType } = blockData;
           const meta = BLOCK_META[blockType];
           if (!meta || !meta.breakable) {
             this.showToast("Bedrock cannot be broken!");
@@ -2135,7 +2219,8 @@
 
         placeOrBuryBlock() {
           this.avatar.triggerActionSwing();
-          if (!this.targetedHit) return;
+          const blockData = this.getHitBlockData(this.targetedHit);
+          if (!blockData) return;
 
           const slot = this.hotbar[this.selectedSlot];
           if (!slot || slot.id === "PICKAXE" || slot.count <= 0) {
@@ -2145,7 +2230,7 @@
             return;
           }
 
-          const { gx, gy, gz } = this.targetedHit.object.userData;
+          const { gx, gy, gz } = blockData;
           const normal = this.targetedHit.face.normal;
           const tx = gx + Math.round(normal.x);
           const ty = gy + Math.round(normal.y);
@@ -2213,8 +2298,9 @@
           }
 
           // 2. If targeting an adjacent face within reach, build there
-          if (this.targetedHit) {
-            const { gx, gy, gz } = this.targetedHit.object.userData;
+          const blockData = this.getHitBlockData(this.targetedHit);
+          if (blockData) {
+            const { gx, gy, gz } = blockData;
             const normal = this.targetedHit.face.normal;
             const tx = gx + Math.round(normal.x);
             const ty = gy + Math.round(normal.y);
@@ -2366,7 +2452,12 @@
             this.avatar.root.rotation.y += diff * Math.min(1, dt * 16);
           }
 
-          this.avatar.update(dt, horizSpeed, this.isGrounded, this.pitch);
+          this.avatar.update(
+            dt,
+            Math.max(horizSpeed, wishSpeed * 0.65),
+            this.isGrounded,
+            this.pitch,
+          );
         }
 
         updateCamera() {
